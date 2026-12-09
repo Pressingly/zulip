@@ -10,6 +10,146 @@ lifecycle](../overview/release-lifecycle.md).
 
 ## Zulip Server 12.x series
 
+### Zulip Server 12.6
+
+_Released 2026-12-08_
+
+- GHSA-m6r3-3498-4vwm: Anyone who knew the link to a file uploaded
+  from the web or desktop app could permanently delete the file,
+  without logging in. Such links are visible to anyone who can see a
+  message containing the file, which for files posted in web-public
+  channels includes anyone on the Internet. This vulnerability was
+  discovered in an internal audit, and independently reported by
+  Anton Klingspor.
+- GHSA-rx59-fqm2-mv9x: A user could send a crafted link to an image,
+  video, or audio file that viewers' browsers loaded directly from a
+  server the user chose, bypassing the Camo proxy. That server could
+  learn the IP address and browser of everyone who viewed the message.
+  This vulnerability was discovered in an internal audit, and
+  independently reported by Aditya Sunny (aditay kumar).
+- GHSA-63wh-292r-p77f: Opening a linked external image in the image
+  viewer loaded it directly from the external server, bypassing the
+  Camo proxy. This revealed the viewer's IP address and browser to
+  that server.
+- GHSA-fm99-v63h-q6wv: Files could stay downloadable by users who
+  can't access any message linking to them, if they knew the file's
+  URL. This happened when a message linking a file was edited to
+  remove the link, or deleted while the file was still linked from
+  other messages. If that message was in a public channel, members who
+  aren't guests could still download the file; if it was in a
+  web-public channel, anyone could. In organizations imported from
+  Slack, Mattermost, Rocket.Chat, or Microsoft Teams, members who
+  aren't guests could download any imported file. This vulnerability
+  was reported by Mitchell Benjamin of Revamp Studio, @JebeenLee,
+  @R3tro16, and @varnit7002-tech.
+- GHSA-gfjf-c5f3-846x: OpenID Connect logins accepted email addresses
+  that the identity provider reported as unverified, if the provider
+  sent the `email_verified` claim as a string rather than the boolean
+  required by the OpenID Connect specification, as non-compliant
+  providers such as Amazon Cognito do. With such a provider, a user
+  who could set their email address at the provider to one they don't
+  control could log in to the Zulip account with that address. This
+  vulnerability was reported by smily (@Ra-inskyy).
+
+### Zulip Server 12.5
+
+_Released 2026-11-19_
+
+- GHSA-f7qf-999g-f6h9: On servers that store uploaded files on local
+  disk (the default), any user, including guests, could make the server
+  read, append data to, or delete arbitrary files accessible to the
+  `zulip` user. This could be used to obtain the server's secrets and
+  to run arbitrary code on the server. Servers that store uploaded files
+  in S3 were not affected. This vulnerability was reported by Thibault
+  Herard (@ThibHrrd) of OWN.
+- GHSA-6c7c-7xjc-qm48: Any user, including guests, could obtain a copy
+  of a file uploaded by another user, including one in another
+  organization on the same server, if they knew the file's URL. They
+  did not need access to the message the file was shared in. This
+  affected files uploaded through the resumable upload API, which the
+  web and desktop apps use for all uploads.
+- GHSA-2fx7-3vcm-hg62: On servers that allow importing from Slack while
+  creating an organization, anyone could obtain the confirmation link of
+  a person creating an organization that way, and take over that
+  organization, including its imported data. Users with an account on
+  the server could also delete another person's uploaded Slack export,
+  or obtain a copy of it (on local disk, even while it was still
+  uploading). Importing from Slack while creating an organization is
+  disabled by default on self-hosted servers.
+- OpenID Connect logins now always use PKCE. If your identity provider
+  rejects PKCE for Zulip's client, enable PKCE for that client, or set
+  `SOCIAL_AUTH_OIDC_USE_PKCE = False` in `/etc/zulip/settings.py` to
+  turn it off for all OpenID Connect providers. Turning it off is not
+  recommended, because PKCE protects against an authorization code
+  injection attack caused by a `python-social-auth` bug
+  ([GHSA-h2r5-x5m7-3935](https://github.com/advisories/GHSA-h2r5-x5m7-3935)).
+
+### Zulip Server 12.4
+
+_Released 2026-11-06_
+
+- GHSA-c9j8-628c-f7rm: A crafted link could pass Zulip's check that it
+  pointed to Dropbox, while making the server fetch a page from another
+  host to generate the link's preview. A page served from that host
+  could then trigger memory corruption in the server process rendering
+  the message, crashing it. It may be possible to exploit this memory
+  corruption to run arbitrary code on the server. Any user who could
+  send messages could exploit this in organizations with previews of
+  linked images and videos enabled, which is the default. This
+  vulnerability was reported by Alex Bouffard (mixbo@pebwalker.com).
+- GHSA-fphq-r53h-f8qj: A bot's owner could make another user the bot's
+  owner while keeping a working copy of its API key, and then use the
+  bot to post in any channel the new owner can post in, and to list the
+  new owner's private channels. The original owner was not able to read
+  messages in the new owner's private channels. A deactivated user could
+  gain similar access if an administrator reactivated one of their bots,
+  since reactivation makes the administrator the bot's owner. Only
+  organization administrators can now change a bot's owner, and
+  reactivating such a bot generates a new API key, and removes the old
+  API key. This vulnerability was discovered by Ada Logics using
+  Google's security automation tooling, and later also independently
+  reported by Yves Soete of Blacksight LLC (@yssoe).
+- GHSA-xgvh-hg6v-gwjm: In organizations with only external
+  authentication methods (e.g., SAML) enabled, anyone with a reusable
+  invitation link could create an account without using any of those
+  methods, as long as they controlled an email address the organization
+  allows. By default, only administrators can create reusable
+  invitation links.
+- GHSA-v36w-q3m9-2xm2: A guest included in a channel's **Who can
+  subscribe to this channel** or **Who can subscribe anyone to this
+  channel** permission could download files uploaded to that channel
+  without being subscribed to it, if they knew the file's URL. The guest
+  could not read the channel's messages, and both permissions are set
+  to nobody by default. This vulnerability was reported by Varnit Yadav
+  (@varnit7002-tech).
+- GHSA-m2g9-5v7r-xqcg: Organization exports with member consent treated
+  deleted users as having consented, so they included every direct
+  message conversation a deleted user had been part of, even messages
+  from participants who had not consented. Creating such an export
+  requires administrator permissions, and deleting a user (as opposed
+  to deactivating them) requires the `manage.py delete_user` management
+  command. This vulnerability was reported by Thai Son Dinh (@sondt99)
+  of VinSOC Labs (R&D).
+- GHSA-m9rx-7c4r-chrc: Organization exports with member consent
+  included private channels that a consenting user had left or been
+  removed from. In channels with shared history, this included messages
+  and files that members who had not consented sent after the
+  consenting user stopped being a member of the channel. Creating such
+  an export requires administrator permissions. This vulnerability was
+  reported by Md Ohidul Islam (@mdohidulserniabat).
+- Updated Python dependencies, including `certifi`, which removes the
+  affected eMudhra root certificate from its CA bundle following the
+  eMudhra CA key compromise.
+- Fixed a bug where messages with several Dropbox folder or file links
+  would fail to send; previews for those links are now fetched after
+  the message is sent.
+- Fixed a bug where re-attaching a file after closing the compose box
+  would get stuck at "Uploading…" until the page was reloaded.
+- Fixed a bug where importing an organization would regenerate the
+  Jdenticon default profile pictures of users in every other
+  organization on the server, changing those pictures and slowing down
+  the import.
+
 ### Zulip Server 12.3
 
 _Released 2026-09-21_
