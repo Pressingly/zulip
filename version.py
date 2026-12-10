@@ -1,6 +1,6 @@
 import os
 
-ZULIP_VERSION = "12.3"
+ZULIP_VERSION = "12.6"
 
 # Add information on number of commits and commit hash to version, if available
 ZULIP_VERSION_WITHOUT_COMMIT = ZULIP_VERSION
@@ -15,7 +15,7 @@ ZULIP_VERSION = lines.pop(0).strip()
 ZULIP_MERGE_BASE = lines.pop(0).strip()
 
 LATEST_MAJOR_VERSION = "12.0"
-LATEST_RELEASE_VERSION = "12.3"
+LATEST_RELEASE_VERSION = "12.6"
 LATEST_RELEASE_ANNOUNCEMENT = "https://blog.zulip.com/zulip-server-12-0"
 
 # Versions of the desktop app below DESKTOP_MINIMUM_VERSION will be
@@ -33,7 +33,7 @@ DESKTOP_WARNING_VERSION = "5.9.3"
 # https://zulip.readthedocs.io/en/latest/documentation/api.html#step-by-step-guide
 # Also available at docs/documentation/api.md.
 
-API_FEATURE_LEVEL = 500
+API_FEATURE_LEVEL = 501
 
 # Bump the minor PROVISION_VERSION to indicate that folks should provision
 # only when going from an old version of the code to a newer version. Bump
@@ -48,4 +48,4 @@ API_FEATURE_LEVEL = 500
 #   historical commits sharing the same major version, in which case a
 #   minor version bump suffices.
 
-PROVISION_VERSION = (383, 0)  # bumped 2026-07-04 to update build_timezone_values
+PROVISION_VERSION = (385, 0)  # bumped 2026-10-21 to upgrade Python requirements
