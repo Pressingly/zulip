@@ -372,7 +372,7 @@ def registration_helper(
         if start_slack_import:
             assert is_realm_import_enabled()
             assert prereg_realm.data_import_metadata.get("slack_access_token") is not None
-            assert prereg_realm.data_import_metadata.get("uploaded_import_file_name") is not None
+            assert prereg_realm.data_import_metadata.get("uploaded_import_file_path_id") is not None
             assert prereg_realm.data_import_metadata.get("is_import_work_queued") is not True
             assert prereg_realm.created_realm is None
 
@@ -385,7 +385,7 @@ def registration_helper(
                 {
                     "type": "import_slack_data",
                     "preregistration_realm_id": prereg_realm.id,
-                    "filename": f"import/{prereg_realm.id}/slack.zip",
+                    "filename": prereg_realm.data_import_metadata["uploaded_import_file_path_id"],
                     "slack_access_token": prereg_realm.data_import_metadata["slack_access_token"],
                 },
             )
@@ -527,6 +527,33 @@ def registration_helper(
             validate_email_not_already_in_realm(realm, email, allow_inactive_mirror_dummies=True)
         except ValidationError:
             return redirect_to_email_login_url(email)
+
+        if (
+            password_required
+            and not password_auth_enabled(realm)
+            # Only signup from an email invite or in the realm import flow is allowed.
+            and prereg_user.confirmation.get().type != Confirmation.INVITATION
+            and not prereg_user.is_realm_importer
+        ):
+            # This should only be reachable in two cases:
+            #
+            # 1. The user entered their email address to begin signup by email
+            #    on the registration page while password auth was enabled, and
+            #    clicked the received confirmation link **after** the
+            #    administrators disabled password auth.
+            # 2. The same, but with the email address entered on a multiuse
+            #    invite link's page.
+            #
+            # When password-based auth methods are disabled, signing up requires
+            # going through an external authentication method (which sets
+            # password_required=False). Email invitations, which explicitly grant
+            # access to the invited address, and realm import owners are exempt.
+            logger.info(
+                "(%s) Rejected signup from email confirmation for %s: password authentication is disabled",
+                realm.string_id,
+                email,
+            )
+            return HttpResponseRedirect(reverse("login"))
 
         if settings.BILLING_ENABLED:
             from corporate.lib.registration import (

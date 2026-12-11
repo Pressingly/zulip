@@ -1900,7 +1900,9 @@ def do_import_realm(import_dir: Path, subdomain: str, processes: int = 1) -> Rea
     # is deterministically generated using a combination of user ID and realm UUID
     # as input value. Since user ID possibly changes on import, the resulting
     # Jdenticon would differ. We regenerate it here using the current user ID.
-    for user_profile in UserProfile.objects.filter(avatar_source=UserProfile.AVATAR_FROM_JDENTICON):
+    for user_profile in UserProfile.objects.filter(
+        avatar_source=UserProfile.AVATAR_FROM_JDENTICON, realm=realm
+    ):
         generate_and_upload_jdenticon_avatar(user_profile, str(realm.uuid), future=False)
 
     # We need to have this check as the emoji files may not
@@ -2349,6 +2351,12 @@ def import_attachments(data: ImportedTableData) -> None:
     fix_datetime_fields(data, "zerver_attachment")
     re_map_foreign_keys(data, "zerver_attachment", "owner", related_table="user_profile")
     re_map_foreign_keys(data, "zerver_attachment", "realm", related_table="realm")
+
+    # The is_realm_public and is_web_public caches in the export may
+    # be stale or incorrect, so unset them to be recomputed on access.
+    for attachment in data["zerver_attachment"]:
+        attachment["is_realm_public"] = None
+        attachment["is_web_public"] = None
 
     # Configure ourselves.  Django models many-to-many (m2m)
     # relations asymmetrically. The parent here refers to the

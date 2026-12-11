@@ -21,6 +21,7 @@ import zerver.lib.upload
 from analytics.models import RealmCount
 from zerver.actions.create_realm import do_create_realm
 from zerver.actions.create_user import do_create_user
+from zerver.actions.message_delete import do_delete_messages
 from zerver.actions.message_send import internal_send_private_message
 from zerver.actions.realm_icon import do_change_icon_source
 from zerver.actions.realm_logo import do_change_logo_source
@@ -38,6 +39,7 @@ from zerver.lib.create_user import copy_default_settings
 from zerver.lib.initial_password import initial_password
 from zerver.lib.realm_icon import realm_icon_url
 from zerver.lib.realm_logo import get_realm_logo_url
+from zerver.lib.retention import restore_data_from_archive
 from zerver.lib.test_classes import UploadSerializeMixin, ZulipTestCase
 from zerver.lib.test_helpers import (
     avatar_disk_path,
@@ -45,11 +47,20 @@ from zerver.lib.test_helpers import (
     get_test_image_file,
     ratelimit_rule,
 )
-from zerver.lib.upload import sanitize_name, upload_message_attachment
+from zerver.lib.upload import claim_attachment, sanitize_name, upload_message_attachment
 from zerver.lib.upload.base import ZulipUploadBackend
 from zerver.lib.upload.local import LocalUploadBackend
 from zerver.lib.upload.s3 import S3UploadBackend
-from zerver.models import Attachment, Message, OnboardingStep, Realm, RealmDomain, UserProfile
+from zerver.models import (
+    ArchivedMessage,
+    Attachment,
+    Message,
+    OnboardingStep,
+    Realm,
+    RealmDomain,
+    Stream,
+    UserProfile,
+)
 from zerver.models.realms import get_realm
 from zerver.models.users import get_system_bot, get_user_by_delivery_email
 
@@ -641,6 +652,74 @@ class FileUploadTest(UploadSerializeMixin, ZulipTestCase):
         self.assertTrue(Attachment.objects.get(path_id=d1_path_id).is_realm_public)
         self.assertTrue(Attachment.objects.get(path_id=d1_path_id).is_web_public)
 
+    def test_claim_attachment_preserves_concurrent_cache_reset(self) -> None:
+        hamlet = self.example_user("hamlet")
+        self.login_user(hamlet)
+        fp = StringIO("zulip!")
+        fp.name = "zulip.txt"
+        result = self.client_post("/json/user_uploads", {"file": fp})
+        path_id = re.sub(r"/user_uploads/", "", self.assert_json_success(result)["url"])
+        body = f"[zulip.txt](http://{hamlet.realm.host}/user_uploads/{path_id})"
+        self.send_stream_message(hamlet, "Denmark", body, "test")
+
+        self.make_stream("private-stream", invite_only=True)
+        self.subscribe(hamlet, "private-stream")
+        private_message = Message.objects.get(
+            id=self.send_stream_message(hamlet, "private-stream", "No attachment", "test")
+        )
+
+        # Simulate the caches being reset, for example by a message
+        # move, after claim_attachment has fetched the attachment.
+        stale_attachment = Attachment.objects.get(path_id=path_id)
+        self.assertTrue(stale_attachment.is_realm_public)
+        Attachment.objects.filter(path_id=path_id).update(is_realm_public=None, is_web_public=None)
+        with mock.patch.object(Attachment.objects, "get", return_value=stale_attachment):
+            claim_attachment(path_id, private_message, is_message_realm_public=False)
+
+        attachment = Attachment.objects.get(path_id=path_id)
+        self.assertIsNone(attachment.is_realm_public)
+        self.assertIsNone(attachment.is_web_public)
+        self.assertEqual(attachment.messages.count(), 2)
+
+    def test_claim_attachment_for_private_message_preserves_unset_web_public_cache(
+        self,
+    ) -> None:
+        hamlet = self.example_user("hamlet")
+        private_stream = self.make_stream("private-stream", invite_only=True)
+        self.subscribe(hamlet, private_stream.name)
+        web_public_stream = self.subscribe(hamlet, "Rome")
+
+        self.login_user(hamlet)
+        fp = StringIO("zulip!")
+        fp.name = "zulip.txt"
+        result = self.client_post("/json/user_uploads", {"file": fp})
+        url = self.assert_json_success(result)["url"]
+        path_id = url.removeprefix("/user_uploads/")
+        body = f"[zulip.txt](http://{hamlet.realm.host}/user_uploads/{path_id})"
+        message_id = self.send_stream_message(hamlet, private_stream.name, body, "test")
+        self.logout()
+
+        response = self.client_get(url)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.headers["Location"].endswith(f"/login/?next={url}"))
+
+        self.login_user(hamlet)
+        result = self.client_patch(
+            f"/json/messages/{message_id}",
+            {"stream_id": web_public_stream.id, "propagate_mode": "change_one"},
+        )
+        self.assert_json_success(result)
+        self.assertIsNone(Attachment.objects.get(path_id=path_id).is_web_public)
+
+        # Sharing the file in a private channel must not mark it as
+        # not web-public, since it is now in a web-public channel.
+        self.send_stream_message(hamlet, private_stream.name, body, "test")
+        self.assertIsNone(Attachment.objects.get(path_id=path_id).is_web_public)
+        self.logout()
+
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+
     def test_check_attachment_reference_update(self) -> None:
         f1 = StringIO("file1")
         f1.name = "file1.txt"
@@ -844,6 +923,36 @@ class FileUploadTest(UploadSerializeMixin, ZulipTestCase):
         self.assertEqual(response.status_code, 302)
         self.assertTrue(response.headers["Location"].endswith(f"/login/?next={url}"))
 
+    def test_cross_realm_file_access_fills_realm_public_cache_correctly(self) -> None:
+        hamlet = self.example_user("hamlet")
+        cordelia = self.example_user("cordelia")
+        lear_user = self.lear_user("king")
+        public_stream = self.make_stream("public-stream")
+        self.subscribe(hamlet, public_stream.name)
+
+        self.login_user(hamlet)
+        fp = StringIO("zulip!")
+        fp.name = "zulip.txt"
+        result = self.client_post("/json/user_uploads", {"file": fp})
+        url = self.assert_json_success(result)["url"]
+        fp_path_id = re.sub(r"/user_uploads/", "", url)
+        body = f"First message ...[zulip.txt](http://{hamlet.realm.host}/user_uploads/{fp_path_id})"
+        self.send_stream_message(hamlet, public_stream.name, body, "test")
+        Attachment.objects.filter(path_id=fp_path_id).update(is_realm_public=None)
+
+        self.login_user(lear_user)
+        response = self.client_get(url, subdomain="lear")
+        self.assertEqual(response.status_code, 403)
+        self.assert_in_response("You are not authorized to view this file.", response)
+        attachment = Attachment.objects.get(path_id=fp_path_id)
+        self.assertTrue(attachment.is_realm_public)
+
+        # A member who isn't subscribed to the channel can still access it.
+        self.login_user(cordelia)
+        response = self.client_get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.getvalue(), b"zulip!")
+
     def test_file_download_authorization_invite_only(self) -> None:
         hamlet = self.example_user("hamlet")
         cordelia = self.example_user("cordelia")
@@ -1040,6 +1149,188 @@ class FileUploadTest(UploadSerializeMixin, ZulipTestCase):
             response = self.client_get(url)
             self.assertEqual(response.getvalue(), b"zulip!")
             self.logout()
+
+    def send_attachment_to_private_and_web_public_channels(
+        self, private_stream: Stream
+    ) -> tuple[str, Message, Message]:
+        hamlet = self.example_user("hamlet")
+        self.login_user(hamlet)
+        fp = StringIO("zulip!")
+        fp.name = "zulip.txt"
+        result = self.client_post("/json/user_uploads", {"file": fp})
+        url = self.assert_json_success(result)["url"]
+        fp_path_id = re.sub(r"/user_uploads/", "", url)
+        body = f"First message ...[zulip.txt](http://{hamlet.realm.host}/user_uploads/{fp_path_id})"
+
+        private_message_id = self.send_stream_message(hamlet, private_stream.name, body, "test")
+        self.subscribe(hamlet, "Rome")
+        web_public_message_id = self.send_stream_message(hamlet, "Rome", body, "test")
+        return (
+            url,
+            Message.objects.get(id=private_message_id),
+            Message.objects.get(id=web_public_message_id),
+        )
+
+    def test_attachment_access_after_public_reference_edited_out(self) -> None:
+        private_stream = self.make_stream("private-stream", invite_only=True)
+        self.subscribe(self.example_user("hamlet"), private_stream.name)
+        self.subscribe(self.example_user("othello"), private_stream.name)
+        url, _private_message, web_public_message = (
+            self.send_attachment_to_private_and_web_public_channels(private_stream)
+        )
+        attachment = Attachment.objects.get(path_id=url.removeprefix("/user_uploads/"))
+        self.assertTrue(attachment.is_realm_public)
+        self.assertTrue(attachment.is_web_public)
+
+        self.login("cordelia")
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+        self.logout()
+
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+
+        self.login("hamlet")
+        result = self.client_patch(
+            f"/json/messages/{web_public_message.id}", {"content": "No attachment"}
+        )
+        self.assert_json_success(result)
+
+        self.login("othello")
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+
+        self.login("cordelia")
+        response = self.client_get(url)
+        self.assertEqual(response.status_code, 403)
+        self.assert_in_response("You are not authorized to view this file.", response)
+        self.logout()
+
+        response = self.client_get(url)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.headers["Location"].endswith(f"/login/?next={url}"))
+
+    def test_attachment_access_after_public_reference_deleted(self) -> None:
+        private_stream = self.make_stream("private-stream", invite_only=True)
+        self.subscribe(self.example_user("hamlet"), private_stream.name)
+        self.subscribe(self.example_user("othello"), private_stream.name)
+        url, _private_message, web_public_message = (
+            self.send_attachment_to_private_and_web_public_channels(private_stream)
+        )
+        attachment = Attachment.objects.get(path_id=url.removeprefix("/user_uploads/"))
+        self.assertTrue(attachment.is_realm_public)
+        self.assertTrue(attachment.is_web_public)
+
+        self.login("cordelia")
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+        self.logout()
+
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+
+        do_delete_messages(web_public_message.realm, [web_public_message], acting_user=None)
+
+        self.login("othello")
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+
+        self.login("cordelia")
+        response = self.client_get(url)
+        self.assertEqual(response.status_code, 403)
+        self.assert_in_response("You are not authorized to view this file.", response)
+        self.logout()
+
+        response = self.client_get(url)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.headers["Location"].endswith(f"/login/?next={url}"))
+
+    def test_attachment_access_after_restoring_private_reference(self) -> None:
+        private_stream = self.make_stream("private-stream", invite_only=True)
+        self.subscribe(self.example_user("hamlet"), private_stream.name)
+        self.subscribe(self.example_user("othello"), private_stream.name)
+        url, private_message, web_public_message = (
+            self.send_attachment_to_private_and_web_public_channels(private_stream)
+        )
+        attachment = Attachment.objects.get(path_id=url.removeprefix("/user_uploads/"))
+        self.assertTrue(attachment.is_realm_public)
+        self.assertTrue(attachment.is_web_public)
+
+        self.login("cordelia")
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+        self.logout()
+
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+
+        realm = private_message.realm
+        do_delete_messages(realm, [web_public_message], acting_user=None)
+        do_delete_messages(realm, [private_message], acting_user=None)
+        self.assertFalse(
+            Attachment.objects.filter(path_id=url.removeprefix("/user_uploads/")).exists()
+        )
+
+        archive_transaction = ArchivedMessage.objects.get(id=private_message.id).archive_transaction
+        restore_data_from_archive(archive_transaction)
+
+        self.login("othello")
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+
+        self.login("cordelia")
+        response = self.client_get(url)
+        self.assertEqual(response.status_code, 403)
+        self.assert_in_response("You are not authorized to view this file.", response)
+        self.logout()
+
+        response = self.client_get(url)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.headers["Location"].endswith(f"/login/?next={url}"))
+
+    def test_attachment_access_after_restoring_public_reference(self) -> None:
+        private_stream = self.make_stream("private-stream", invite_only=True)
+        self.subscribe(self.example_user("hamlet"), private_stream.name)
+        self.subscribe(self.example_user("othello"), private_stream.name)
+        url, _private_message, web_public_message = (
+            self.send_attachment_to_private_and_web_public_channels(private_stream)
+        )
+        path_id = url.removeprefix("/user_uploads/")
+
+        do_delete_messages(web_public_message.realm, [web_public_message], acting_user=None)
+
+        # These requests recompute the caches from the remaining
+        # private message.
+        self.login("cordelia")
+        response = self.client_get(url)
+        self.assertEqual(response.status_code, 403)
+        self.assert_in_response("You are not authorized to view this file.", response)
+        self.logout()
+
+        response = self.client_get(url)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.headers["Location"].endswith(f"/login/?next={url}"))
+
+        attachment = Attachment.objects.get(path_id=path_id)
+        self.assertFalse(attachment.is_realm_public)
+        self.assertFalse(attachment.is_web_public)
+
+        archive_transaction = ArchivedMessage.objects.get(
+            id=web_public_message.id
+        ).archive_transaction
+        restore_data_from_archive(archive_transaction)
+
+        self.login("othello")
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+
+        self.login("cordelia")
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
+        self.logout()
+
+        response = self.client_get(url)
+        self.assertEqual(response.getvalue(), b"zulip!")
 
     def test_serve_local(self) -> None:
         def check_xsend_links(

@@ -1,5 +1,6 @@
 import base64
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -1757,25 +1758,35 @@ class SocialAuthBase(DesktopFlowTestingLib, ZulipTestCase, ABC):
         multiuse_object_key = multiuse_confirmation.confirmation_key
         account_data_dict = self.get_account_data_dict(email=email, name=name)
 
-        # First, try to sign up for closed realm without using an invitation
-        result = self.social_auth_test(
-            account_data_dict, expect_choose_email_screen=True, subdomain=subdomain, is_signup=True
-        )
-        result = self.client_get(result["Location"])
-        # Verify that we're unable to sign up, since this is a closed realm
-        self.assertEqual(result.status_code, 200)
-        self.assert_in_success_response(["Sign up"], result)
+        # We test with password-based backends disabled, to verify that the additional
+        # restrictions on signup that are exercised in such configurations don't break
+        # the external auth signup flow.
+        backend_path = f"zproject.backends.{self.BACKEND_CLASS.__name__}"
+        with self.settings(
+            AUTHENTICATION_BACKENDS=(backend_path, "zproject.backends.ZulipDummyBackend")
+        ):
+            # First, try to sign up for closed realm without using an invitation
+            result = self.social_auth_test(
+                account_data_dict,
+                expect_choose_email_screen=True,
+                subdomain=subdomain,
+                is_signup=True,
+            )
+            result = self.client_get(result["Location"])
+            # Verify that we're unable to sign up, since this is a closed realm
+            self.assertEqual(result.status_code, 200)
+            self.assert_in_success_response(["Sign up"], result)
 
-        result = self.social_auth_test(
-            account_data_dict,
-            subdomain=subdomain,
-            is_signup=True,
-            expect_choose_email_screen=True,
-            multiuse_object_key=multiuse_object_key,
-        )
-        self.stage_two_of_registration(
-            result, realm, subdomain, email, name, name, self.BACKEND_CLASS.full_name_validated
-        )
+            result = self.social_auth_test(
+                account_data_dict,
+                subdomain=subdomain,
+                is_signup=True,
+                expect_choose_email_screen=True,
+                multiuse_object_key=multiuse_object_key,
+            )
+            self.stage_two_of_registration(
+                result, realm, subdomain, email, name, name, self.BACKEND_CLASS.full_name_validated
+            )
 
         # Verify the PreregistrationUser object was set up as expected.
         prereg_user = PreregistrationUser.objects.last()
@@ -5157,38 +5168,41 @@ class GenericOpenIdConnectTest(SocialAuthBase):
         )
 
     def test_social_auth_with_email_verified_claim(self) -> None:
-        account_data_dict = self.get_account_data_dict(email=self.email, name=self.name)
-        # An IdP explicitly reporting the email as unverified must be rejected.
-        account_data_dict["email_verified"] = False
         subdomain = "zulip"
         realm = get_realm(subdomain)
-        with self.assertLogs(self.logger_string, level="WARNING") as m:
+        # An IdP explicitly reporting the email as unverified must be rejected.
+        # Amazon Cognito sends the claim as a string rather than a boolean.
+        for email_verified in [False, "false"]:
+            account_data_dict = self.get_account_data_dict(email=self.email, name=self.name)
+            account_data_dict["email_verified"] = email_verified
+            with self.assertLogs(self.logger_string, level="WARNING") as m:
+                result = self.social_auth_test(account_data_dict, subdomain=subdomain)
+                self.assertEqual(result.status_code, 302)
+                self.assertEqual(result["Location"], realm.url + "/login/")
+            self.assertEqual(
+                m.output,
+                [
+                    self.logger_output(
+                        "Social auth ({}) failed because user has no verified emails".format(
+                            "OpenID Connect"
+                        ),
+                        "warning",
+                    )
+                ],
+            )
+
+        # An explicit email_verified claim of True, or "true" from Cognito, is
+        # accepted. The case where the optional claim is absent entirely is
+        # covered by the other success tests in this class, which don't set it.
+        for email_verified in [True, "true"]:
+            account_data_dict = self.get_account_data_dict(email=self.email, name=self.name)
+            account_data_dict["email_verified"] = email_verified
+
             result = self.social_auth_test(account_data_dict, subdomain=subdomain)
+            data = load_subdomain_token(result)
+            self.assertEqual(data["email"], self.example_email("hamlet"))
+            self.assertEqual(data["subdomain"], "zulip")
             self.assertEqual(result.status_code, 302)
-            self.assertEqual(result["Location"], realm.url + "/login/")
-        self.assertEqual(
-            m.output,
-            [
-                self.logger_output(
-                    "Social auth ({}) failed because user has no verified emails".format(
-                        "OpenID Connect"
-                    ),
-                    "warning",
-                )
-            ],
-        )
-
-        # An explicit email_verified=True claim is accepted. The case where the
-        # optional claim is absent entirely is covered by the other success
-        # tests in this class, which don't set it.
-        account_data_dict = self.get_account_data_dict(email=self.email, name=self.name)
-        account_data_dict["email_verified"] = True
-
-        result = self.social_auth_test(account_data_dict, subdomain="zulip")
-        data = load_subdomain_token(result)
-        self.assertEqual(data["email"], self.example_email("hamlet"))
-        self.assertEqual(data["subdomain"], "zulip")
-        self.assertEqual(result.status_code, 302)
 
     @override
     def test_social_auth_no_key(self) -> None:
@@ -5277,6 +5291,16 @@ class GenericOpenIdConnectTest(SocialAuthBase):
                 self.JWKS_URL = original_JWKS_URL
                 self.USER_INFO_URL = original_USER_INFO_URL
                 self.AUTH_FINISH_URL = original_AUTH_FINISH_URL
+
+    def test_social_auth_oidc_pkce(self) -> None:
+        with self.mock_oidc_discovery(self.BASE_OIDC_URL):
+            result = self.client_get(self.LOGIN_URL, subdomain="zulip")
+            result = self.client_get(result["Location"])
+        params = parse_qs(urlsplit(result["Location"]).query)
+        self.assertEqual(params["code_challenge_method"], ["S256"])
+        digest = hashlib.sha256(self.client.session["oidc_code_verifier"].encode()).digest()
+        code_challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+        self.assertEqual(params["code_challenge"], [code_challenge])
 
     def test_no_idp_parameter(self) -> None:
         with self.assertLogs(self.logger_string, level="INFO") as m:
