@@ -80,10 +80,10 @@ class zulip::common {
     # https://github.com/tus/tusd/releases
     # Keep in sync with tools/setup/install-tusd
     'tusd' => {
-      'version' => '2.9.1',
+      'version' => '2.10.4',
       'sha256'  => {
-        'amd64'   => '140066be543e40493abd1fda1d1e33ab7fa0e8b9a61d247130f6777e64bf28f6',
-        'aarch64' => 'c9c46eba6e46b8062f863af6a5423f6f72b5157939d967087cd9b6d7c6bd19cf',
+        'amd64'   => 'a55e2b9070eb360cbff39dd874090c56ba978126bff39e603e8604a9c916bff0',
+        'aarch64' => '4e5858a58108190f898d926efb23b61e7ad077754e2d5bf97fa8f336cca76bd3',
       },
     },
 
