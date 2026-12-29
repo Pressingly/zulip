@@ -90,11 +90,16 @@ S3_SKIP_CHECKSUM = True
 ```
 
 ...and adding `s3_key` and `s3_secret_key` in `/etc/zulip/zulip-secrets.conf`,
-you will need to also add a `/etc/zulip/gcp_key.json` which contains a [service
-account key][gcp-key] with "Storage Object Admin" permissions on the uploads
-bucket. This is used by the `tusd` chunked upload service when receiving file
-uploads from clients.
+the `tusd` chunked upload service, which receives file uploads from clients,
+needs its own access to the uploads bucket, with "Storage Object Admin"
+permissions. Either:
 
+- Run Zulip where Google's [Application Default Credentials][gcp-adc] are
+  available, such as on GKE with Workload Identity; or
+- Add a `/etc/zulip/gcp_key.json` which contains a [service account
+  key][gcp-key]. If this file exists, it is used.
+
+[gcp-adc]: https://cloud.google.com/docs/authentication/application-default-credentials
 [gcp-key]: https://cloud.google.com/iam/docs/keys-create-delete
 
 ## S3 local caching

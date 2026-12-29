@@ -8,6 +8,8 @@ from typing_extensions import override
 
 from scripts.lib.zulip_tools import get_config, get_config_file
 
+GCP_KEY_FILE = "/etc/zulip/gcp_key.json"
+
 
 class Command(BaseCommand):
     help = """Starts the tusd server"""
@@ -67,7 +69,10 @@ class Command(BaseCommand):
             "https://storage.googleapis.com/",
         ):
             tusd_args.append(f"-gcs-bucket={settings.S3_AUTH_UPLOADS_BUCKET}")
-            env_vars["GCS_SERVICE_ACCOUNT_FILE"] = "/etc/zulip/gcp_key.json"
+            # Without a key file, tusd uses Google's Application Default
+            # Credentials, such as GKE's Workload Identity.
+            if os.path.exists(GCP_KEY_FILE):
+                env_vars["GCS_SERVICE_ACCOUNT_FILE"] = GCP_KEY_FILE
         else:
             tusd_args.append(f"-s3-bucket={settings.S3_AUTH_UPLOADS_BUCKET}")
             if settings.S3_ENDPOINT_URL is not None:

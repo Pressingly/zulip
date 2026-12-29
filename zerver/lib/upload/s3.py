@@ -1,4 +1,5 @@
 import os
+import re
 import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -243,6 +244,10 @@ class S3UploadBackend(ZulipUploadBackend):
 
     @override
     def generate_message_upload_path(self, realm_id: str, sanitized_file_name: str) -> str:
+        # tusd stores its own "<upload ID>.info" and, on GCS, "<upload ID>_<number>"
+        # objects next to the upload, and refuses upload IDs that look like them.
+        if re.search(r"(\.info|_[0-9]+)$", sanitized_file_name, re.IGNORECASE):
+            sanitized_file_name += "-file"
         return "/".join(
             [
                 realm_id,
