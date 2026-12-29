@@ -98,6 +98,19 @@ class S3Test(ZulipTestCase):
         self.assertEqual(s3_thumbnail_image["Metadata"], {})
 
     @use_s3_backend
+    def test_message_upload_path_avoids_tusd_names(self) -> None:
+        # tusd refuses upload IDs which look like its own objects.
+        backend = S3UploadBackend()
+        for name, expected in [
+            ("evil.INFO", "evil.INFO-file"),
+            ("scan_2026", "scan_2026-file"),
+            ("my_photo_1.png", "my_photo_1.png"),
+            ("info", "info"),
+        ]:
+            path_id = backend.generate_message_upload_path("2", name)
+            self.assertEqual(path_id.split("/")[2], expected)
+
+    @use_s3_backend
     def test_save_attachment_contents(self) -> None:
         create_s3_buckets(settings.S3_AUTH_UPLOADS_BUCKET)
         user_profile = self.example_user("hamlet")
