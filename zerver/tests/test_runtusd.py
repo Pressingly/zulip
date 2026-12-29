@@ -8,15 +8,16 @@ from django.test import override_settings
 from zerver.lib.test_classes import ZulipTestCase
 
 
-@override_settings(
-    LOCAL_UPLOADS_DIR=None,
-    LOCAL_FILES_DIR=None,
-    S3_AUTH_UPLOADS_BUCKET="uploads",
-    S3_ENDPOINT_URL="https://storage.googleapis.com",
-)
 class RunTusdGCSTest(ZulipTestCase):
     def run_tusd(self, key_file: str) -> tuple[list[str], dict[str, str]]:
+        # Not on the class: ZulipTestCase.tearDown needs LOCAL_UPLOADS_DIR.
         with (
+            override_settings(
+                LOCAL_UPLOADS_DIR=None,
+                LOCAL_FILES_DIR=None,
+                S3_AUTH_UPLOADS_BUCKET="uploads",
+                S3_ENDPOINT_URL="https://storage.googleapis.com",
+            ),
             patch("zerver.management.commands.runtusd.GCP_KEY_FILE", key_file),
             patch("os.execvpe") as mock_exec,
         ):
